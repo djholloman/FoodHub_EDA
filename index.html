@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FoodHub order dashboard</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;800&family=Source+Sans+3:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:#f3f6f4;--ink:#14261f;--line:#c5d3cc;--a:#0f766e;--b:#b4235a}
+@media (prefers-color-scheme:dark){:root{--bg:#10201b;--ink:#e6efeb;--line:#2e463d;--a:#4fd1c5;--b:#f472a6}}
+body{margin:0 auto;max-width:960px;padding:24px 16px;background:var(--bg);color:var(--ink);font:17px/1.5 "Source Sans 3",system-ui,sans-serif}
+h1,h2{font-family:"Bricolage Grotesque",system-ui,sans-serif;line-height:1.15}
+h1{font-size:2.3rem;font-weight:800;margin:0 0 8px}h2{font-size:1.3rem;margin:28px 0 8px}
+nav{display:flex;flex-wrap:wrap;gap:4px;border-bottom:2px solid var(--line);margin-top:20px}
+button,select,input{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:6px 10px}
+nav button{border:0;border-bottom:4px solid transparent;border-radius:0;cursor:pointer}
+nav button[aria-selected=true]{border-color:var(--a);font-weight:600}
+.row{display:flex;flex-wrap:wrap;gap:16px;margin:16px 0}.row>*{flex:1 1 260px;min-width:0}
+.chart{position:relative;height:260px}
+output{display:block;font:800 2.2rem "Bricolage Grotesque",system-ui,sans-serif}
+.scroll{overflow:auto;max-height:480px}table{border-collapse:collapse;width:100%}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{position:sticky;top:0;background:var(--bg)}th button{border:0;padding:0;font-weight:600;cursor:pointer}
+label input{width:100%;box-sizing:border-box}
+</style>
+</head>
+<body>
+<h1>Weekends bring the orders. Weekdays bring the wait.</h1>
+<p id="status">Loading orders…</p>
+<input type="file" id="file" accept=".csv" hidden>
+<main id="app" hidden>
+<nav role="tablist">
+<button role="tab" data-t="demand">Demand and delivery</button>
+<button role="tab" data-t="rest">Restaurants</button>
+<button role="tab" data-t="sim">Commission simulator</button>
+</nav>
+
+<section id="demand">
+<p><label>Cuisine <select id="cuisine"><option value="">All cuisines</option></select></label></p>
+<p id="summary" aria-live="polite"></p>
+<div class="row">
+<div><h2>Orders</h2><div class="chart"><canvas id="c1"></canvas></div></div>
+<div><h2>Average minutes</h2><div class="chart"><canvas id="c2"></canvas></div></div>
+</div>
+</section>
+
+<section id="rest">
+<p><label>Find a restaurant or cuisine <input type="search" id="q"></label></p>
+<div class="scroll"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div>
+</section>
+
+<section id="sim">
+<div class="row">
+<label>Lower threshold ($)<input type="number" id="t1" value="5" min="0"></label>
+<label>Rate above it (%)<input type="number" id="r1" value="15" min="0" max="100"></label>
+</div><div class="row">
+<label>Middle threshold ($)<input type="number" id="t2" value="20" min="0"></label>
+<label>Rate above it (%)<input type="number" id="r2" value="25" min="0" max="100"></label>
+</div><div class="row">
+<label>Top threshold ($)<input type="number" id="t3" value="35" min="0"></label>
+<label>Rate above it (%)<input type="number" id="r3" value="25" min="0" max="100"></label>
+</div>
+<div class="row" aria-live="polite">
+<div>Simulated commission revenue<output id="rev"></output></div>
+<div>Change from current rates<output id="diff"></output></div>
+</div>
+<p id="reach"></p>
+<p>This assumes order volume and order values stay the same. The data can’t show how restaurants or customers would respond to new rates.</p>
+</section>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const sum=a=>a.reduce((s,x)=>s+x,0), avg=a=>a.length?sum(a)/a.length:null;
+const money=n=>n.toLocaleString("en-US",{style:"currency",currency:"USD"});
+const fee=(c,t)=>{const hit=t.filter(x=>c>x[0]).sort((a,b)=>b[0]-a[0])[0];return hit?c*hit[1]/100:0};
+const NOW=[[5,15],[20,25]];
+const clean=s=>s.replace(/\s*_.*$/,"").replace("Ì©","é").replace("Ì±","ñ");
+let data=[],charts=[],rows=[],key="orders",dir=-1;
+
+function demand(){
+  const c=$("cuisine").value, d=data.filter(o=>!c||o.cuisine_type===c);
+  const g=["Weekday","Weekend"].map(k=>d.filter(o=>o.day_of_the_week===k));
+  const mean=f=>g.map(x=>avg(x.map(o=>o[f])));
+  const css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  Chart.defaults.color=css("--ink");Chart.defaults.borderColor=css("--line");
+  charts.forEach(x=>x.destroy());
+  const make=(id,datasets,legend)=>new Chart($(id),{type:"bar",data:{labels:["Weekday","Weekend"],datasets},
+    options:{maintainAspectRatio:false,plugins:{legend:{display:legend}},scales:{y:{beginAtZero:true}}}});
+  charts=[make("c1",[{label:"Orders",data:g.map(x=>x.length),backgroundColor:css("--a")}],false),
+    make("c2",[{label:"Delivery",data:mean("delivery_time"),backgroundColor:css("--b")},
+      {label:"Preparation",data:mean("food_preparation_time"),backgroundColor:css("--a")}],true)];
+  const dt=mean("delivery_time");
+  $("summary").textContent=`${d.length.toLocaleString()} orders. `+(g[0].length&&g[1].length?
+    `Weekday delivery averages ${dt[0].toFixed(1)} minutes and weekend delivery ${dt[1].toFixed(1)}.`:"Only one part of the week has orders.");
+}
+
+const cols=[["name","Restaurant"],["cuisine","Cuisine"],["orders","Orders"],["value","Avg order"],["rev","Commission"],["rating","Avg rating"],["unrated","Unrated"]];
+function table(){
+  const q=$("q").value.toLowerCase();
+  const list=rows.filter(r=>(r.name+" "+r.cuisine).toLowerCase().includes(q)).sort((a,b)=>{
+    const x=a[key],y=b[key];
+    if(x===null||y===null) return (x===null)-(y===null);
+    return dir*(typeof x==="string"?x.localeCompare(y):x-y)});
+  $("body").replaceChildren(...list.map(r=>{
+    const tr=document.createElement("tr");
+    [r.name,r.cuisine,r.orders,money(r.value),money(r.rev),r.rating===null?"None":r.rating.toFixed(2),Math.round(r.unrated*100)+"%"]
+      .forEach(v=>tr.insertCell().textContent=v);
+    return tr}));
+}
+
+function sim(){
+  const t=[1,2,3].map(i=>[+$("t"+i).value,+$("r"+i).value]);
+  const base=sum(data.map(o=>fee(o.cost_of_the_order,NOW))), now=sum(data.map(o=>fee(o.cost_of_the_order,t)));
+  $("rev").textContent=money(now);
+  const d=Math.round((now-base)*100)/100;
+  $("diff").textContent=(d>0?"+":"")+money(d||0);
+  $("reach").textContent="Orders above each threshold: "+t.map(x=>`${money(x[0])}, ${data.filter(o=>o.cost_of_the_order>x[0]).length.toLocaleString()}`).join("; ")+".";
+}
+
+function show(id){
+  document.querySelectorAll("section").forEach(s=>s.hidden=s.id!==id);
+  document.querySelectorAll("[role=tab]").forEach(b=>b.setAttribute("aria-selected",b.dataset.t===id));
+}
+
+function start(res){
+  data=res.data;
+  if(!data.length||!("cost_of_the_order" in data[0])) return fail();
+  data.forEach(o=>o.restaurant_name=clean(String(o.restaurant_name)));
+  const groups={};
+  data.forEach(o=>(groups[o.restaurant_name]??=[]).push(o));
+  rows=Object.entries(groups).map(([name,g])=>{
+    const rated=g.map(o=>Number(o.rating)).filter(Number.isFinite);
+    return {name,cuisine:g[0].cuisine_type,orders:g.length,value:avg(g.map(o=>o.cost_of_the_order)),
+      rev:sum(g.map(o=>fee(o.cost_of_the_order,NOW))),rating:avg(rated),unrated:1-rated.length/g.length}});
+  [...new Set(data.map(o=>o.cuisine_type))].sort().forEach(c=>$("cuisine").add(new Option(c)));
+  $("head").replaceChildren(...cols.map(([k,label])=>{
+    const th=document.createElement("th"),b=document.createElement("button");
+    b.textContent=label;b.onclick=()=>{dir=key===k?-dir:(k==="name"||k==="cuisine"?1:-1);key=k;table()};
+    th.append(b);return th}));
+  $("app").hidden=false;$("file").hidden=true;
+  $("status").textContent=`${data.length.toLocaleString()} FoodHub orders from ${rows.length} restaurants.`;
+  show("demand");demand();table();sim();
+}
+function fail(){
+  $("status").textContent="The order file didn’t load. Choose foodhub_order_data.csv from your computer.";
+  $("file").hidden=false;
+}
+const opts={header:true,dynamicTyping:true,skipEmptyLines:true,complete:start,error:fail};
+$("file").onchange=e=>e.target.files[0]&&Papa.parse(e.target.files[0],opts);
+$("cuisine").onchange=demand;$("q").oninput=table;$("sim").oninput=sim;
+document.querySelectorAll("[role=tab]").forEach(b=>b.onclick=()=>show(b.dataset.t));
+matchMedia("(prefers-color-scheme:dark)").onchange=()=>data.length&&demand();
+Papa.parse("foodhub_order_data.csv",{...opts,download:true});
+</script>
+</body>
+</html>
